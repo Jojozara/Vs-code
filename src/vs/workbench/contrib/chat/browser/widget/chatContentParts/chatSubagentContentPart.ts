@@ -583,7 +583,12 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 	}
 
 	private updateHover(): void {
-		if (!this.modelName || !this._collapseButton) {
+		if (!this._collapseButton) {
+			return;
+		}
+
+		if (!this.modelName) {
+			this._hoverDisposable.clear();
 			return;
 		}
 
@@ -795,7 +800,7 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 					const { description, isDefaultDescription, agentName, modelName } = ChatSubagentContentPart.extractSubagentInfo(toolInvocation);
 					const descriptionChanged = this._isDefaultDescription && !isDefaultDescription;
 					const agentNameChanged = !!agentName && agentName !== this.agentName;
-					const modelNameChanged = !!modelName && modelName !== this.modelName;
+					const modelNameChanged = modelName !== this.modelName;
 					if (descriptionChanged || agentNameChanged || modelNameChanged) {
 						if (descriptionChanged) {
 							this.description = description;
