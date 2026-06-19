@@ -576,10 +576,10 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 	private getTitleAriaLabel(): string {
 		const rawName = this.agentName || localize('chat.subagent.prefix', 'Subagent');
 		const prefix = rawName.charAt(0).toUpperCase() + rawName.slice(1);
-		const modelText = this.modelName ? ` \u2014 ${this.modelName}` : '';
-		const toolCallText = this.currentRunningToolMessage && this.isActive ? ` \u2014 ${this.currentRunningToolMessage}` : ``;
+		const modelFragment = this.modelName ? localize('chat.subagent.ariaLabel.modelFragment', " \u2014 {0}", this.modelName) : '';
+		const toolFragment = (this.currentRunningToolMessage && this.isActive) ? localize('chat.subagent.ariaLabel.toolFragment', " \u2014 {0}", this.currentRunningToolMessage) : '';
 
-		return `${prefix}: ${this.description}${modelText}${toolCallText}`;
+		return localize('chat.subagent.ariaLabel', "{0}: {1}{2}{3}", prefix, this.description, modelFragment, toolFragment);
 	}
 
 	private updateHover(): void {
