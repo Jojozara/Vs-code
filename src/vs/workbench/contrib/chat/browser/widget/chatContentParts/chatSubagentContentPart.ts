@@ -103,10 +103,11 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 	// Current tool message for collapsed title (persists even after tool completes)
 	private currentRunningToolMessage: string | undefined;
 
-	// Model name used by this subagent for hover tooltip
+	// Model name used by this subagent
 	private modelName: string | undefined;
 	private _isDefaultDescription: boolean;
 	private readonly _hoverDisposable = this._register(new MutableDisposable());
+	private titleModelSpan: HTMLElement | undefined;
 
 	// Confirmation auto-expand tracking
 	private toolsWaitingForConfirmation: number = 0;
@@ -283,6 +284,7 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 
 		// Set up hover tooltip with model name if available
 		this.updateHover();
+		this.updateTitle();
 
 		// Render the prompt section at the start if available (must be after wrapper is initialized)
 		this.renderPromptSection();
@@ -490,6 +492,7 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 		if (!this.isActive) {
 			labelElement.textContent = '';
 			this.titleShimmerSpan = undefined;
+			this.titleModelSpan = undefined;
 
 			this._titleDetailRendered.clear();
 			this._titleFileWidgetStore.clear();
@@ -503,7 +506,13 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 			descSpan.textContent = ` ${this.description}`;
 			labelElement.appendChild(descSpan);
 
-			this._collapseButton.element.ariaLabel = shimmerText;
+			if (this.modelName) {
+				this.titleModelSpan = $('span.chat-subagent-model-label');
+				this.titleModelSpan.textContent = ` \u2014 ${this.modelName}`;
+				labelElement.appendChild(this.titleModelSpan);
+			}
+
+			this._collapseButton.element.ariaLabel = this.getTitleAriaLabel();
 			this._collapseButton.element.ariaExpanded = String(this.isExpanded());
 			return;
 		}
@@ -513,8 +522,24 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 			labelElement.textContent = '';
 			this.titleShimmerSpan = $('span.chat-thinking-title-shimmer');
 			labelElement.appendChild(this.titleShimmerSpan);
+			this.titleModelSpan = undefined;
+			this.titleDetailContainer = undefined;
 		}
 		this.titleShimmerSpan.textContent = shimmerText;
+
+		// Show model name inline during active state if available
+		if (this.modelName) {
+			if (this.titleModelSpan) {
+				this.titleModelSpan.textContent = ` \u2014 ${this.modelName}`;
+			} else {
+				this.titleModelSpan = $('span.chat-subagent-model-label');
+				this.titleModelSpan.textContent = ` \u2014 ${this.modelName}`;
+				this.titleShimmerSpan.after(this.titleModelSpan);
+			}
+		} else if (this.titleModelSpan) {
+			this.titleModelSpan.remove();
+			this.titleModelSpan = undefined;
+		}
 
 		// Dispose previous detail rendering
 		this._titleDetailRendered.clear();
@@ -539,9 +564,22 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 			this.titleDetailContainer = result.element;
 		}
 
-		const fullLabel = `${shimmerText}${toolCallText}`;
-		this._collapseButton.element.ariaLabel = fullLabel;
+		this._collapseButton.element.ariaLabel = this.getTitleAriaLabel();
 		this._collapseButton.element.ariaExpanded = String(this.isExpanded());
+	}
+
+	protected override updateAriaLabel(element: HTMLElement, _label: string, expanded?: boolean): void {
+		element.ariaLabel = this.getTitleAriaLabel();
+		element.ariaExpanded = String(expanded);
+	}
+
+	private getTitleAriaLabel(): string {
+		const rawName = this.agentName || localize('chat.subagent.prefix', 'Subagent');
+		const prefix = rawName.charAt(0).toUpperCase() + rawName.slice(1);
+		const modelText = this.modelName ? ` \u2014 ${this.modelName}` : '';
+		const toolCallText = this.currentRunningToolMessage && this.isActive ? ` \u2014 ${this.currentRunningToolMessage}` : ``;
+
+		return `${prefix}: ${this.description}${modelText}${toolCallText}`;
 	}
 
 	private updateHover(): void {
@@ -754,16 +792,21 @@ export class ChatSubagentContentPart extends ChatCollapsibleContentPart implemen
 					// after the part was first constructed in PendingConfirmation).
 					// Re-read metadata and update the title if real values are
 					// now available that we didn't have before.
-					const { description, isDefaultDescription, agentName } = ChatSubagentContentPart.extractSubagentInfo(toolInvocation);
+					const { description, isDefaultDescription, agentName, modelName } = ChatSubagentContentPart.extractSubagentInfo(toolInvocation);
 					const descriptionChanged = this._isDefaultDescription && !isDefaultDescription;
 					const agentNameChanged = !!agentName && agentName !== this.agentName;
-					if (descriptionChanged || agentNameChanged) {
+					const modelNameChanged = !!modelName && modelName !== this.modelName;
+					if (descriptionChanged || agentNameChanged || modelNameChanged) {
 						if (descriptionChanged) {
 							this.description = description;
 							this._isDefaultDescription = isDefaultDescription;
 						}
 						if (agentNameChanged) {
 							this.agentName = agentName;
+						}
+						if (modelNameChanged) {
+							this.modelName = modelName;
+							this.updateHover();
 						}
 						this.updateTitle();
 					}
