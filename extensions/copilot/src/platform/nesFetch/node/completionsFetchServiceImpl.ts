@@ -46,7 +46,7 @@ export class CompletionsFetchService implements ICompletionsFetchService {
 
 	public async fetch(
 		url: string,
-		secretKey: string,
+		secretKey: string | undefined,
 		params: IFetchRequestParams,
 		requestId: string,
 		ct: CancellationToken,
@@ -286,19 +286,20 @@ export class CompletionsFetchService implements ICompletionsFetchService {
 
 	private getHeaders(
 		requestId: string,
-		secretKey: string,
+		secretKey: string | undefined,
 		headerOverrides: Record<string, string> = {},
 	): Record<string, string> {
 		const headers: Record<string, string> = {
 			'Content-Type': 'application/json',
-			'x-policy-id': 'nil',
-			Authorization: 'Bearer ' + secretKey,
 			'X-Request-Id': requestId,
-			'X-GitHub-Api-Version': '2025-04-01',
-			...headerOverrides,
 		};
+		if (secretKey) {
+			headers['x-policy-id'] = 'nil';
+			headers.Authorization = 'Bearer ' + secretKey;
+			headers['X-GitHub-Api-Version'] = '2025-04-01';
+		}
 
-		return headers;
+		return { ...headers, ...headerOverrides };
 	}
 }
 
