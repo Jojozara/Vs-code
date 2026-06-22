@@ -11,7 +11,7 @@ import { localize } from '../../../../nls.js';
 import { RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
 import { createDecorator } from '../../../../platform/instantiation/common/instantiation.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
-import { ICopilotManagedSettingsService, collectManagedSettingsDefinitions, projectManagedSettings } from '../../../../platform/policy/common/copilotManagedSettings.js';
+import { ICopilotManagedSettingsService, IFileManagedSettingsService, collectManagedSettingsDefinitions, projectManagedSettings } from '../../../../platform/policy/common/copilotManagedSettings.js';
 import { AbstractPolicyService, getRestrictedPolicyValue, IPolicyService, PolicyDefinition, PolicyValue } from '../../../../platform/policy/common/policy.js';
 import { IDefaultAccountService } from '../../../../platform/defaultAccount/common/defaultAccount.js';
 
@@ -73,17 +73,20 @@ export class AccountPolicyService extends AbstractPolicyService implements IPoli
 	// Read-only — the MultiplexPolicyService owns calling updatePolicyDefinitions.
 	private readonly managedPolicyReader?: IPolicyService;
 	private readonly copilotManagedSettingsService?: ICopilotManagedSettingsService;
+	private readonly fileManagedSettingsService?: IFileManagedSettingsService;
 
 	constructor(
 		@ILogService private readonly logService: ILogService,
 		@IDefaultAccountService private readonly defaultAccountService: IDefaultAccountService,
 		managedPolicyService?: IPolicyService,
 		copilotManagedSettingsService?: ICopilotManagedSettingsService,
+		fileManagedSettingsService?: IFileManagedSettingsService,
 	) {
 		super();
 
 		this.managedPolicyReader = managedPolicyService;
 		this.copilotManagedSettingsService = copilotManagedSettingsService;
+		this.fileManagedSettingsService = fileManagedSettingsService;
 
 		this._updatePolicyDefinitions(this.policyDefinitions);
 		this._register(this.defaultAccountService.onDidChangePolicyData(() => {
@@ -101,6 +104,11 @@ export class AccountPolicyService extends AbstractPolicyService implements IPoli
 		}
 		if (this.copilotManagedSettingsService) {
 			this._register(this.copilotManagedSettingsService.onDidChangeManagedSettings(() => {
+				this._updatePolicyDefinitions(this.policyDefinitions);
+			}));
+		}
+		if (this.fileManagedSettingsService) {
+			this._register(this.fileManagedSettingsService.onDidChangeManagedSettings(() => {
 				this._updatePolicyDefinitions(this.policyDefinitions);
 			}));
 		}
@@ -177,23 +185,30 @@ export class AccountPolicyService extends AbstractPolicyService implements IPoli
 		return this.copilotManagedSettingsService.updatePolicyDefinitions(policyDefinitions);
 	}
 
-	private getPolicyData(managedSettings?: ManagedSettingsData): IPolicyData | undefined {
+	private getPolicyData(mdmManagedSettings?: ManagedSettingsData): IPolicyData | undefined {
 		const accountPolicyData = this.defaultAccountService.policyData ?? undefined;
-		const nativeManagedSettings = managedSettings ?? this.copilotManagedSettingsService?.managedSettings;
-		const hasNativeManagedSettings = nativeManagedSettings && Object.keys(nativeManagedSettings).length > 0;
-		if (!accountPolicyData && !hasNativeManagedSettings) {
+
+		// Managed settings arrive from three delivery channels.
+		// Precedence (highest wins): Server > Native MDM > File.
+		const fileBased = this.fileManagedSettingsService?.managedSettings;
+		const nativeMdm = mdmManagedSettings ?? this.copilotManagedSettingsService?.managedSettings;
+		const serverDelivered = accountPolicyData?.managedSettings;
+
+		const hasFile = fileBased !== undefined && Object.keys(fileBased).length > 0;
+		const hasMdm = nativeMdm !== undefined && Object.keys(nativeMdm).length > 0;
+		const hasServer = serverDelivered !== undefined && Object.keys(serverDelivered).length > 0;
+
+		if (!accountPolicyData && !hasMdm && !hasFile) {
 			return undefined;
 		}
 
-		// Single authoritative source: server-delivered managed settings win over native MDM.
-		// See `.github/skills/add-policy/github-managed-settings.md` for the precedence rationale.
-		const serverManagedSettings = accountPolicyData?.managedSettings;
-		const hasServerManagedSettings = serverManagedSettings && Object.keys(serverManagedSettings).length > 0;
-		const winningManagedSettings = hasServerManagedSettings ? serverManagedSettings : nativeManagedSettings;
-
 		const declaredManagedSettings = collectManagedSettingsDefinitions(this.policyDefinitions);
 		const managedSettingsData = projectManagedSettings(
-			{ ...winningManagedSettings },
+			{
+				...(hasFile ? fileBased : {}),
+				...(hasMdm ? nativeMdm : {}),
+				...(hasServer ? serverDelivered : {}),
+			},
 			declaredManagedSettings,
 			msg => this.logService.warn(`[AccountPolicy] ${msg}`)
 		);
