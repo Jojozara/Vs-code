@@ -129,6 +129,20 @@ suite('CancellableRequestMap', () => {
 			assert.strictEqual(cancelled1, false);
 			assert.strictEqual(cancelled2, false);
 		});
+
+		test('set is a no-op after dispose', () => {
+			const map = new CancellableRequestMap<{ value: number }>();
+			map.dispose();
+
+			const cts = store.add(new CancellationTokenSource());
+			let cancelled = false;
+			map.set(1, { value: 42 }, cts.token, () => { cancelled = true; });
+
+			assert.strictEqual(map.get(1), undefined, 'entry must not be added after dispose');
+
+			cts.cancel();
+			assert.strictEqual(cancelled, false, 'listener must not be registered after dispose');
+		});
 	});
 
 	suite('already-cancelled token', () => {
