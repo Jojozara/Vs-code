@@ -22,7 +22,6 @@ export class CancellableRequestMap<T extends object> implements IDisposable {
 
 	set(requestId: number, value: T, token: CancellationToken, onCancel: () => void): void {
 		if (this._isDisposed) {
-			console.warn(new Error('Trying to add to a CancellableRequestMap that has already been disposed of.').stack);
 			return;
 		}
 		this.delete(requestId);
