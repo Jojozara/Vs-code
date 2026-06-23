@@ -3,19 +3,67 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
 import { safeIntl } from '../../../../base/common/date.js';
+import { createMarkdownCommandLink, MarkdownString } from '../../../../base/common/htmlContent.js';
+import { Disposable, DisposableStore } from '../../../../base/common/lifecycle.js';
+import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
+import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
 import { IContextKeyService } from '../../../../platform/contextkey/common/contextkey.js';
+import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
+import { IOpenerService } from '../../../../platform/opener/common/opener.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
+import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
+import { IWorkbenchAssignmentService } from '../../../services/assignment/common/assignmentService.js';
 import { IWorkbenchContribution } from '../../../common/contributions.js';
 import { ChatEntitlement, IChatEntitlementService, IQuotaSnapshot, IRateLimitSnapshot } from '../../../services/chat/common/chatEntitlementService.js';
-import { isSelectedModelCopilot, SELECTED_MODEL_STORAGE_KEY_PREFIX } from '../common/chatSelectedModel.js';
-import { ILanguageModelsService } from '../common/languageModels.js';
+import { getSelectedModelIdentifier, getSelectedModelMetadata, isSelectedModelCopilot, SELECTED_MODEL_STORAGE_KEY_PREFIX } from '../common/chatSelectedModel.js';
+import { COPILOT_VENDOR_ID, ILanguageModelsService } from '../common/languageModels.js';
+import { IChatWidgetService } from './chat.js';
 import { ChatInputNotificationSeverity, IChatInputNotification, IChatInputNotificationService } from './widget/input/chatInputNotificationService.js';
 
 const QUOTA_NOTIFICATION_ID = 'copilot.quotaStatus';
 const THRESHOLDS = [50, 75, 90, 95];
+const TRAJECTORY_NUDGE_SPEC = {
+	treatment: 'config.chatQuotaTrajectoryNudge',
+	shownStorageKey: 'chat.quotaTrajectory.shownPeriod',
+	averageDailyUsageThreshold: 4.5,
+	minimumPercentUsed: 10,
+	maximumPercentUsed: 35,
+	billingPeriodDays: 30,
+	msPerDay: 24 * 60 * 60 * 1000,
+	learnMoreUrl: 'https://aka.ms/token-usage-tips',
+	learnMoreCommandId: 'workbench.action.chat.learnMoreAboutCreditUsage',
+	tryAutoCommandId: 'workbench.action.chat.quotaTrajectoryTryAuto',
+} as const;
+
+type ChatQuotaTrajectoryNudgeLinkClickedClassification = {
+	owner: 'rfeltis';
+	comment: 'Tracks when users click the chat quota trajectory nudge learn more link.';
+};
+
+type ChatQuotaTrajectoryNudgeTryAutoClickedClassification = {
+	owner: 'rfeltis';
+	comment: 'Tracks when users click the chat quota trajectory nudge Try Auto link.';
+};
+
+type ChatQuotaTrajectoryNudgeEnrollmentEvent = {
+	treatment: boolean;
+	entitlement: string;
+	averageDailyUsage: number;
+	percentUsed: number;
+	linkToAuto: 'enabled' | 'alreadyAuto' | 'autoIneligible';
+};
+
+type ChatQuotaTrajectoryNudgeEnrollmentClassification = {
+	owner: 'rfeltis';
+	comment: 'Tracks when a user is assigned to a flight for the chat quota trajectory nudge experiment, to measure experiment exposure.';
+	treatment: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The treatment value assigned by the experiment service (true for the treatment arm, false for control).' };
+	entitlement: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'The user entitlement when the user was assigned to the experiment flight.' };
+	averageDailyUsage: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The average daily monthly quota usage percentage when the user was assigned to the experiment flight.' };
+	percentUsed: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'The monthly quota percentage used when the user was assigned to the experiment flight.' };
+	linkToAuto: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Whether the Try Auto link was shown, or why it was not shown.' };
+};
 
 /**
  * Persisted flag remembering that the user dismissed the quota-exceeded
@@ -53,6 +101,8 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 	private _prevAdditionalUsageEnabled: boolean | undefined;
 	private _prevSessionPercentUsed: number | undefined;
 	private _prevWeeklyPercentUsed: number | undefined;
+	private _trajectoryTreatment: boolean | undefined;
+	private _trajectoryAssignmentRequested = false;
 
 	constructor(
 		@IChatEntitlementService private readonly _chatEntitlementService: IChatEntitlementService,
@@ -60,12 +110,17 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 		@IContextKeyService private readonly _contextKeyService: IContextKeyService,
 		@ILanguageModelsService private readonly _languageModelsService: ILanguageModelsService,
 		@IStorageService private readonly _storageService: IStorageService,
+		@IWorkbenchAssignmentService private readonly _assignmentService: IWorkbenchAssignmentService,
+		@ITelemetryService private readonly _telemetryService: ITelemetryService,
+		@IChatWidgetService private readonly _chatWidgetService: IChatWidgetService,
 	) {
 		super();
 
 		this._register(this._chatEntitlementService.onDidChangeQuotaRemaining(() => this._update()));
 		this._register(this._chatEntitlementService.onDidChangeQuotaExceeded(() => this._update()));
 		this._register(this._chatEntitlementService.onDidChangeEntitlement(() => this._update()));
+		this._register(CommandsRegistry.registerCommand(TRAJECTORY_NUDGE_SPEC.learnMoreCommandId, (accessor: ServicesAccessor) => this._handleCreditEfficiencyLearnMoreCommand(accessor)));
+		this._register(CommandsRegistry.registerCommand(TRAJECTORY_NUDGE_SPEC.tryAutoCommandId, () => this._handleTryAutoCommand()));
 
 		// Re-evaluate when the selected model changes (e.g. switching between Copilot and BYOK).
 		// The chatModelId context key is widget-scoped and may not bubble to the global
@@ -88,6 +143,29 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 
 		// Check initial state in case quota is already exhausted at startup
 		this._update();
+	}
+
+	/**
+	 * Enrolls the user in the trajectory experiment. Called lazily, only once
+	 * the user has met every condition required to render the nudge, so that
+	 * the experiment is not diluted with users who would never be exposed.
+	 *
+	 * Stores the raw treatment value. `undefined` means the user is not
+	 * assigned to the flight (or assignments are not available); only a `true`
+	 * treatment renders the nudge. We deliberately do not coerce a missing
+	 * assignment into a synthetic "control" value, since that would assume an
+	 * enrollment that may not exist. Enrollment telemetry is emitted only when
+	 * the user is actually assigned to a flight.
+	 */
+	private async _resolveTrajectoryTreatment(warning: { averageDailyUsage: number; percentUsed: number }): Promise<void> {
+		const treatment = await this._assignmentService.getTreatment<boolean>(TRAJECTORY_NUDGE_SPEC.treatment);
+		this._trajectoryTreatment = treatment;
+		if (treatment !== undefined) {
+			this._logQuotaTrajectoryNudgeEnrolled(treatment, warning);
+		}
+		if (treatment === true) {
+			this._update();
+		}
 	}
 
 	private _getRelevantSnapshot(): IQuotaSnapshot | undefined {
@@ -179,6 +257,12 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 
 		// Priority 2: Quota approaching threshold
 		if (isQuotaNotificationEligible) {
+			const trajectoryWarning = this._computeQuotaTrajectoryWarning();
+			if (trajectoryWarning) {
+				this._showQuotaTrajectoryWarning(trajectoryWarning);
+				return;
+			}
+
 			const quotaWarning = this._computeQuotaWarning();
 			if (quotaWarning) {
 				this._showQuotaApproachingWarning(quotaWarning);
@@ -215,6 +299,112 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 			return { percentUsed: Math.floor(percentUsed) };
 		}
 		return undefined;
+	}
+
+	private _computeQuotaTrajectoryWarning(): { averageDailyUsage: number; percentUsed: number } | undefined {
+		if (!this._isTrajectoryEligibleEntitlement() || this._isTrajectoryShownInCurrentPeriod()) {
+			return undefined;
+		}
+
+		const snapshot = this._getRelevantSnapshot();
+		if (!snapshot || snapshot.unlimited || snapshot.percentRemaining <= 0) {
+			return undefined;
+		}
+
+		const resetDate = this._chatEntitlementService.quotas.resetDate;
+		if (!resetDate) {
+			return undefined;
+		}
+
+		const resetTime = new Date(resetDate).getTime();
+		if (!Number.isFinite(resetTime)) {
+			return undefined;
+		}
+
+		const periodStartTime = resetTime - (TRAJECTORY_NUDGE_SPEC.billingPeriodDays * TRAJECTORY_NUDGE_SPEC.msPerDay);
+		const elapsedDays = Math.max(0, (Date.now() - periodStartTime) / TRAJECTORY_NUDGE_SPEC.msPerDay);
+		if (elapsedDays <= 0) {
+			return undefined;
+		}
+
+		const percentUsed = 100 - snapshot.percentRemaining;
+		if (percentUsed < TRAJECTORY_NUDGE_SPEC.minimumPercentUsed || percentUsed > TRAJECTORY_NUDGE_SPEC.maximumPercentUsed) {
+			return undefined;
+		}
+
+		const averageDailyUsage = percentUsed / elapsedDays;
+		if (averageDailyUsage < TRAJECTORY_NUDGE_SPEC.averageDailyUsageThreshold) {
+			return undefined;
+		}
+
+		// Every render condition is met. Enroll in the experiment now
+		// (just-in-time) so treatment and control cohorts are assigned at the
+		// same point and users who would never see the nudge are not exposed.
+		// While assignment is pending, fall through; _update re-runs once it
+		// resolves and only the treatment cohort then renders the nudge.
+		if (!this._trajectoryAssignmentRequested) {
+			this._trajectoryAssignmentRequested = true;
+			void this._resolveTrajectoryTreatment({ averageDailyUsage, percentUsed });
+		}
+		return this._trajectoryTreatment === true ? { averageDailyUsage, percentUsed } : undefined;
+	}
+
+	private _showQuotaTrajectoryWarning(warning: { averageDailyUsage: number; percentUsed: number }): void {
+		this._showingExhausted = false;
+		this._storeTrajectoryShown();
+		const linkToAuto = this._getLinkToAutoDecision();
+		const shouldShowTryAuto = linkToAuto === 'enabled';
+		const tryAutoLink = shouldShowTryAuto ? createMarkdownCommandLink({
+			text: localize('quota.trajectory.tryAuto', "Try auto"),
+			id: TRAJECTORY_NUDGE_SPEC.tryAutoCommandId,
+			tooltip: localize('quota.trajectory.tryAutoTooltip', "Try Auto"),
+		}) : undefined;
+		const learnMoreLink = createMarkdownCommandLink({
+			text: shouldShowTryAuto
+				? localize('quota.trajectory.learnMore', "learn about optimizing usage")
+				: localize('quota.trajectory.learnMoreStandalone', "Learn about optimizing usage"),
+			id: TRAJECTORY_NUDGE_SPEC.learnMoreCommandId,
+			tooltip: localize('quota.trajectory.learnMoreTooltip', "Learn about optimizing usage"),
+		});
+		const message = tryAutoLink
+			? localize({ key: 'quota.trajectory.messageWithTryAuto', comment: ['{Locked="["}', '{Locked="]({0})"}', '{Locked="]({1})"}'] }, "You're likely to exhaust your AI credits before your billing period. {0} or {1}", tryAutoLink, learnMoreLink)
+			: localize({ key: 'quota.trajectory.message', comment: ['{Locked="["}', '{Locked="]({0})"}'] }, "You're likely to exhaust your AI credits before your billing period. {0}", learnMoreLink);
+
+		this._setNotification({
+			id: QUOTA_NOTIFICATION_ID,
+			severity: ChatInputNotificationSeverity.Info,
+			message: new MarkdownString(message, { isTrusted: { enabledCommands: shouldShowTryAuto ? [TRAJECTORY_NUDGE_SPEC.tryAutoCommandId, TRAJECTORY_NUDGE_SPEC.learnMoreCommandId] : [TRAJECTORY_NUDGE_SPEC.learnMoreCommandId] } }),
+			description: undefined,
+			actions: [],
+			dismissible: true,
+			autoDismissOnMessage: false,
+		});
+	}
+
+	private async _handleCreditEfficiencyLearnMoreCommand(accessor: ServicesAccessor): Promise<void> {
+		this._telemetryService.publicLog2<{}, ChatQuotaTrajectoryNudgeLinkClickedClassification>('chatQuotaTrajectoryNudgeLinkClicked');
+		queueMicrotask(() => this._hideNotification());
+		await accessor.get(IOpenerService).open(URI.parse(TRAJECTORY_NUDGE_SPEC.learnMoreUrl));
+	}
+
+	private _handleTryAutoCommand(): void {
+		this._telemetryService.publicLog2<{}, ChatQuotaTrajectoryNudgeTryAutoClickedClassification>('chatQuotaTrajectoryNudgeTryAutoClicked');
+		const autoModelIdentifier = this._getAutoModelIdentifier();
+		const widget = this._chatWidgetService.lastFocusedWidget;
+		if (autoModelIdentifier && widget?.input.canSwitchModelByIdentifier(autoModelIdentifier)) {
+			widget.input.switchModelByIdentifier(autoModelIdentifier);
+		}
+		queueMicrotask(() => this._hideNotification());
+	}
+
+	private _logQuotaTrajectoryNudgeEnrolled(treatment: boolean, warning: { averageDailyUsage: number; percentUsed: number }): void {
+		this._telemetryService.publicLog2<ChatQuotaTrajectoryNudgeEnrollmentEvent, ChatQuotaTrajectoryNudgeEnrollmentClassification>('chatQuotaTrajectoryNudgeEnrolled', {
+			treatment,
+			entitlement: ChatEntitlement[this._chatEntitlementService.entitlement],
+			averageDailyUsage: Math.round(warning.averageDailyUsage * 100) / 100,
+			percentUsed: Math.round(warning.percentUsed * 100) / 100,
+			linkToAuto: this._getLinkToAutoDecision(),
+		});
 	}
 
 	/**
@@ -399,8 +589,44 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 		return isSelectedModelCopilot(this._contextKeyService, this._storageService, this._languageModelsService);
 	}
 
+	private _getLinkToAutoDecision(): 'enabled' | 'alreadyAuto' | 'autoIneligible' {
+		if (this._isAutoModelSelected()) {
+			return 'alreadyAuto';
+		}
+		const autoModelIdentifier = this._getAutoModelIdentifier();
+		if (!autoModelIdentifier || this._chatWidgetService.lastFocusedWidget?.input.canSwitchModelByIdentifier(autoModelIdentifier) !== true) {
+			return 'autoIneligible';
+		}
+		return 'enabled';
+	}
+
+	private _isAutoModelSelected(): boolean {
+		const metadata = getSelectedModelMetadata(this._contextKeyService, this._storageService, this._languageModelsService);
+		if (metadata) {
+			return this._isAutoModel(metadata.id, metadata.vendor);
+		}
+		const identifier = getSelectedModelIdentifier(this._contextKeyService, this._storageService);
+		return identifier === 'auto' || identifier?.endsWith('/auto') === true;
+	}
+
+	private _getAutoModelIdentifier(): string | undefined {
+		return this._languageModelsService.getLanguageModelIds().find(identifier => {
+			const metadata = this._languageModelsService.lookupLanguageModel(identifier);
+			return !!metadata && this._isAutoModel(metadata.id, metadata.vendor);
+		});
+	}
+
+	private _isAutoModel(id: string, vendor: string): boolean {
+		return id === 'auto' && (vendor === COPILOT_VENDOR_ID || vendor === 'copilotcli');
+	}
+
 	private _isManagedPlan(entitlement: ChatEntitlement): boolean {
 		return entitlement === ChatEntitlement.Business || entitlement === ChatEntitlement.Enterprise;
+	}
+
+	private _isTrajectoryEligibleEntitlement(): boolean {
+		const entitlement = this._chatEntitlementService.entitlement;
+		return entitlement === ChatEntitlement.Pro || entitlement === ChatEntitlement.ProPlus || entitlement === ChatEntitlement.Max;
 	}
 
 	private _isManagedPlanBlocked(): boolean {
@@ -431,6 +657,30 @@ export class ChatQuotaNotificationContribution extends Disposable implements IWo
 			? { month: 'long', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }
 			: { month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' }
 		).value.format(resetDate);
+	}
+
+	private _getTrajectoryPeriodKey(): string | undefined {
+		const resetDate = this._chatEntitlementService.quotas.resetDate;
+		if (!resetDate) {
+			return undefined;
+		}
+		const date = new Date(resetDate);
+		if (!Number.isFinite(date.getTime())) {
+			return undefined;
+		}
+		return `${date.getUTCFullYear()}-${date.getUTCMonth() + 1}`;
+	}
+
+	private _isTrajectoryShownInCurrentPeriod(): boolean {
+		const periodKey = this._getTrajectoryPeriodKey();
+		return !!periodKey && this._storageService.get(TRAJECTORY_NUDGE_SPEC.shownStorageKey, StorageScope.APPLICATION) === periodKey;
+	}
+
+	private _storeTrajectoryShown(): void {
+		const periodKey = this._getTrajectoryPeriodKey();
+		if (periodKey) {
+			this._storageService.store(TRAJECTORY_NUDGE_SPEC.shownStorageKey, periodKey, StorageScope.APPLICATION, StorageTarget.USER);
+		}
 	}
 
 	private _setNotification(notification: IChatInputNotification): void {
