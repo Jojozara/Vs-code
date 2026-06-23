@@ -19,6 +19,12 @@
 		overflow: visible;
 	}
 
+	/* Model label shown in subagent title */
+	.chat-subagent-model-label {
+		color: var(--vscode-descriptionForeground);
+		font-weight: normal;
+	}
+
 	/* Prompt and result section styling */
 	.chat-subagent-section {
 		padding: 4px 12px 4px 18px;

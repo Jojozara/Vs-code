@@ -1615,5 +1615,227 @@ suite('ChatSubagentContentPart', () => {
 			const modelHover = setupDelayedHoverCalls.find(c => c.content.includes('Claude Sonnet 4'));
 			assert.ok(modelHover, 'Should set up hover with model name after completion');
 		});
+
+		test('should show model name in title for serialized invocations', () => {
+			const serializedInvocation = createMockSerializedToolInvocation({
+				toolSpecificData: {
+					kind: 'subagent',
+					description: 'Completed task',
+					agentName: 'TestAgent',
+					prompt: 'Do the thing',
+					result: 'Done',
+					modelName: 'GPT-4o'
+				}
+			});
+			const context = createMockRenderContext(true);
+
+			const part = createPart(serializedInvocation, context);
+			const button = getCollapseButton(part);
+			assert.ok(button, 'Should have collapse button');
+
+			const label = getCollapseButtonLabel(button);
+			assert.ok(label, 'Should have label');
+
+			const modelLabel = label.querySelector('.chat-subagent-model-label');
+			assert.ok(modelLabel, 'Should have model label element in title');
+			assert.ok(modelLabel.textContent?.includes('GPT-4o'), 'Model label should contain model name');
+		});
+
+		test('should not show model name in title when no model name is available', () => {
+			const serializedInvocation = createMockSerializedToolInvocation({
+				toolSpecificData: {
+					kind: 'subagent',
+					description: 'Completed task',
+					agentName: 'TestAgent',
+					prompt: 'Do the thing',
+					result: 'Done',
+					// no modelName
+				}
+			});
+			const context = createMockRenderContext(true);
+
+			const part = createPart(serializedInvocation, context);
+			const button = getCollapseButton(part);
+			assert.ok(button, 'Should have collapse button');
+
+			const label = getCollapseButtonLabel(button);
+			assert.ok(label, 'Should have label');
+
+			const modelLabel = label.querySelector('.chat-subagent-model-label');
+			assert.strictEqual(modelLabel, null, 'Should not have model label when no model name');
+		});
+
+		test('should show model name in title after tool completion', () => {
+			const toolSpecificData: IChatSubagentToolInvocationData = {
+				kind: 'subagent',
+				description: 'Working on task',
+				agentName: 'TestAgent',
+				prompt: 'Do stuff',
+			};
+
+			const toolInvocation = createMockToolInvocation({
+				toolSpecificData,
+				stateType: IChatToolInvocation.StateKind.Executing,
+			});
+			const context = createMockRenderContext(false);
+
+			const part = createPart(toolInvocation, context);
+			const button = getCollapseButton(part);
+			assert.ok(button, 'Should have collapse button');
+
+			// Simulate invoke() setting modelName on toolSpecificData
+			toolSpecificData.modelName = 'Claude Sonnet 4';
+
+			// Simulate tool completion
+			const state = toolInvocation.state as ReturnType<typeof observableValue<IChatToolInvocation.State>>;
+			state.set(createState(IChatToolInvocation.StateKind.Completed), undefined);
+
+			const label = getCollapseButtonLabel(button);
+			assert.ok(label, 'Should have label');
+
+			const modelLabel = label.querySelector('.chat-subagent-model-label');
+			assert.ok(modelLabel, 'Should have model label element after completion');
+			assert.ok(modelLabel.textContent?.includes('Claude Sonnet 4'), 'Model label should contain resolved model name');
+		});
+
+		test('should include model name in aria-label for completed subagents', () => {
+			const serializedInvocation = createMockSerializedToolInvocation({
+				toolSpecificData: {
+					kind: 'subagent',
+					description: 'Completed task',
+					agentName: 'TestAgent',
+					prompt: 'Do the thing',
+					result: 'Done',
+					modelName: 'GPT-4o'
+				}
+			});
+			const context = createMockRenderContext(true);
+
+			const part = createPart(serializedInvocation, context);
+			const button = getCollapseButton(part);
+			assert.ok(button, 'Should have collapse button');
+
+			const ariaLabel = button.getAttribute('aria-label') ?? '';
+			assert.ok(ariaLabel.includes('GPT-4o'), 'aria-label should include model name for completed subagent');
+		});
+
+		test('should not duplicate model label on repeated updateTitle calls', () => {
+			const toolSpecificData: IChatSubagentToolInvocationData = {
+				kind: 'subagent',
+				description: 'Working on task',
+				agentName: 'TestAgent',
+				prompt: 'Do stuff',
+				modelName: 'Claude Sonnet 4',
+			};
+
+			const toolInvocation = createMockToolInvocation({
+				toolSpecificData,
+				stateType: IChatToolInvocation.StateKind.Executing,
+			});
+			const context = createMockRenderContext(false);
+
+			const part = createPart(toolInvocation, context);
+
+			// Force multiple title updates by tracking tool invocations
+			const childTool = createMockToolInvocation({
+				stateType: IChatToolInvocation.StateKind.Executing,
+				invocationMessage: 'Reading file',
+			});
+			part.trackToolState(childTool);
+
+			const childTool2 = createMockToolInvocation({
+				stateType: IChatToolInvocation.StateKind.Executing,
+				invocationMessage: 'Writing file',
+			});
+			part.trackToolState(childTool2);
+
+			const button = getCollapseButton(part);
+			assert.ok(button, 'Should have collapse button');
+			const label = getCollapseButtonLabel(button);
+			assert.ok(label, 'Should have label');
+
+			const modelLabels = label.querySelectorAll('.chat-subagent-model-label');
+			assert.strictEqual(modelLabels.length, 1, 'Should have exactly one model label after repeated updates');
+		});
+
+		test('should show model name in title for active invocations with initial modelName', () => {
+			const toolInvocation = createMockToolInvocation({
+				toolSpecificData: {
+					kind: 'subagent',
+					description: 'Working on task',
+					agentName: 'TestAgent',
+					prompt: 'Do stuff',
+					modelName: 'GPT-4o',
+				},
+				stateType: IChatToolInvocation.StateKind.Executing,
+			});
+			const context = createMockRenderContext(false);
+
+			const part = createPart(toolInvocation, context);
+			const button = getCollapseButton(part);
+			assert.ok(button, 'Should have collapse button');
+
+			const label = getCollapseButtonLabel(button);
+			assert.ok(label, 'Should have label');
+			const modelLabel = label.querySelector('.chat-subagent-model-label');
+			assert.ok(modelLabel, 'Should have model label element while active');
+			assert.ok(modelLabel.textContent?.includes('GPT-4o'), 'Model label should contain initial model name');
+
+			const ariaLabel = button.getAttribute('aria-label') ?? '';
+			assert.ok(ariaLabel.includes('GPT-4o'), 'aria-label should include model name while active');
+		});
+
+		test('should preserve model name in aria-label after expand and collapse', () => {
+			const serializedInvocation = createMockSerializedToolInvocation({
+				toolSpecificData: {
+					kind: 'subagent',
+					description: 'Completed task',
+					agentName: 'TestAgent',
+					prompt: 'Do the thing',
+					result: 'Done',
+					modelName: 'GPT-4o'
+				}
+			});
+			const context = createMockRenderContext(true);
+
+			const part = createPart(serializedInvocation, context);
+			const button = getCollapseButton(part);
+			assert.ok(button, 'Should have collapse button');
+
+			button.click();
+			assert.ok(button.getAttribute('aria-label')?.includes('GPT-4o'), 'aria-label should include model name after expand');
+
+			button.click();
+			assert.ok(button.getAttribute('aria-label')?.includes('GPT-4o'), 'aria-label should include model name after collapse');
+		});
+
+		test('should show model name when active metadata updates later', () => {
+			const toolSpecificData: IChatSubagentToolInvocationData = {
+				kind: 'subagent',
+				description: 'Working on task',
+				agentName: 'TestAgent',
+				prompt: 'Do stuff',
+			};
+			const toolInvocation = createMockToolInvocation({
+				toolSpecificData,
+				stateType: IChatToolInvocation.StateKind.Executing,
+			});
+			const context = createMockRenderContext(false);
+
+			const part = createPart(toolInvocation, context);
+			const button = getCollapseButton(part);
+			assert.ok(button, 'Should have collapse button');
+
+			toolSpecificData.modelName = 'Claude Sonnet 4';
+			const state = toolInvocation.state as ReturnType<typeof observableValue<IChatToolInvocation.State>>;
+			state.set(createState(IChatToolInvocation.StateKind.Executing), undefined);
+
+			const label = getCollapseButtonLabel(button);
+			assert.ok(label, 'Should have label');
+			const modelLabel = label.querySelector('.chat-subagent-model-label');
+			assert.ok(modelLabel, 'Should have model label element after metadata update');
+			assert.ok(modelLabel.textContent?.includes('Claude Sonnet 4'), 'Model label should contain late model name');
+			assert.ok(button.getAttribute('aria-label')?.includes('Claude Sonnet 4'), 'aria-label should include late model name');
+		});
 	});
 });
